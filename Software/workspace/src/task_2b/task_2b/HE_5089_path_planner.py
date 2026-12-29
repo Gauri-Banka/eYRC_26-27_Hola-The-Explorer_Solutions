@@ -16,11 +16,11 @@
 *****************************************************************************************
 '''
 
-# Team ID:          [ Team-ID ]
-# Author List:      [ Names of team members who worked on this file, separated by comma ]
+# Team ID:          [ 5089 ]
+# Author List:      [ Gauri Banka,Haripriya ]
 # Filename:         path_planner.py
-# Functions:        [ Add every extra helper function you write to this list ]
-# Global variables: [ Add every extra global variable you declare to this list ]
+# Functions:        pillar_mask, clearance_map, narrow_penalty, astar, line_clear, simplify
+# Global variables: PILLAR_S_MAX, PILLAR_V_MIN, PILLAR_V_MAX, EXTRA_PAD, CLEAR_WANT, CLEAR_COST
 
 
 ############################ WHAT YOU HAVE TO DO ##############################
@@ -59,7 +59,16 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
 
 ################# ADD EXTRA IMPORTS / GLOBALS HERE ############
+import heapq
 
+# Pillars are GREY: very low colour saturation, medium brightness (HSV).
+# If the planner says the grid is empty or too full, tune these three numbers.
+PILLAR_S_MAX = 60
+PILLAR_V_MIN = 0        # 0 so BLACK obstacles are caught too
+PILLAR_V_MAX = 215
+EXTRA_PAD = 0.0         # m, extra fixed room round obstacles (0 = off; it can close narrow gaps)
+CLEAR_WANT = 0.04       # m, the route tries to stay this far from obstacles (beyond the safety pad)
+CLEAR_COST = 2.0        # how strongly narrow gaps are avoided when a wider way round exists
 ###############################################################
 
 
@@ -81,10 +90,11 @@ CELL_SIZE = ARENA_SIZE / GRID_CELLS  # m, about 1 cm
 SAND_LOW, SAND_HIGH = (10, 40, 170), (30, 120, 255)      # sand colour, HSV
 
 # ----------------------------------------------------- planning (tunable)
-PLAN_CELL = 0.04                     # m, planning grid cell
-PLAN_SPEED = 0.24                    # m/s, the speed the path is timed at
+PLAN_CELL = 0.02                     # m, planning grid cell (finer = centres better in narrow gaps)
+PLAN_SPEED = 0.25                    # m/s, the speed the path is timed at
 GOAL_STOP = 2.0                      # s, stop this long on each goal
-START_DELAY = 2.0                    # s, from publishing to setting off
+START_DELAY = 10.0                   # s, from publishing to setting off. Start the follower within
+                                     # this time. (If both nodes are launched together, 2.0 is enough.)
 
 LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
@@ -127,6 +137,16 @@ def clear_circle(occupied, xy, radius):
     occupied[(x - xy[0]) ** 2 + (y - xy[1]) ** 2 <= radius ** 2] = False
 
 
+def pillar_mask(frame):
+    """Grey things only (pillars), as a GRID_CELLS x GRID_CELLS bool grid."""
+    hsv = cv2.cvtColor(cv2.medianBlur(crop_arena(frame), 5), cv2.COLOR_BGR2HSV)
+    grey = cv2.inRange(hsv, (0, 0, PILLAR_V_MIN), (179, PILLAR_S_MAX, PILLAR_V_MAX))
+    # drop thin grey lines / specks, keep solid blobs
+    grey = cv2.morphologyEx(grey, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    small = cv2.resize(grey, (GRID_CELLS, GRID_CELLS), interpolation=cv2.INTER_AREA)
+    return small > 0
+
+
 def remove_drivable(frame, occupied, robots, goals):
     """Free what a robot may drive over; return the grid.
 
@@ -134,11 +154,34 @@ def remove_drivable(frame, occupied, robots, goals):
     including the painted floor, the start circles, the robot and the goal
     dots, which leaves NO path. Keep the pillars (and each pad's payload)."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO:
-    #   - painted floor: find it by colour in crop_arena(frame) and free it
-    #     (the pillars are grey, so colour separates them)
-    #   - start circles, robots, goal dots: clear_circle(), with room round
-    #     each goal for the whole robot
+    # 1. painted floor is coloured, pillars are grey -> keep only grey obstacles
+    before = occupied.copy()
+    occupied = occupied & pillar_mask(frame)
+    # DEBUG: look at these images, then delete these lines when it works
+    cv2.imwrite("/tmp/dbg_1_camera_crop.png", crop_arena(frame))
+    cv2.imwrite("/tmp/dbg_2_all_nonsand.png", np.where(before, 0, 255).astype(np.uint8))
+    cv2.imwrite("/tmp/dbg_3_pillars_only.png", np.where(occupied, 0, 255).astype(np.uint8))
+    print("DEBUG non-sand %.1f%%, pillars-only %.1f%%"
+          % (100.0 * before.mean(), 100.0 * occupied.mean()))
+
+    # 1b. grow every obstacle a bit more: the robot cuts corners and the camera
+    #     sees the TOP of tall obstacles, not where they stand on the floor
+    k = int(math.ceil(EXTRA_PAD / CELL_SIZE))
+    disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1))
+    occupied = cv2.dilate(occupied.astype(np.uint8), disc) > 0
+
+    # 2. start circles and robots are drivable
+    for c in START_CIRCLES:
+        clear_circle(occupied, c, ROBOT_RADIUS + 0.02)
+    for r in robots:
+        # the robot's own spot needs the same room as a goal (the start sits close to the wall)
+        clear_circle(occupied, r, ROBOT_RADIUS + SAFETY_MARGIN + EXTRA_PAD + PLAN_CELL)
+
+    # 3. room round each goal for the whole robot (planning_grid grows
+    #    obstacles by this pad, so clear a bit more than the pad)
+    goal_room = ROBOT_RADIUS + SAFETY_MARGIN + EXTRA_PAD + PLAN_CELL
+    for g in goals:
+        clear_circle(occupied, g, goal_room)
     return occupied
     ##################################################
 
@@ -188,17 +231,139 @@ def nearest_free(blocked, p, max_r=0.30):
     return min(free, key=lambda q: math.dist(to_world(q), p)) if free else None
 
 
+def clearance_map(blocked):
+    """Metres from each free planning cell's centre to the nearest blocked cell."""
+    return cv2.distanceTransform((~blocked).astype(np.uint8), cv2.DIST_L2, 5) * PLAN_CELL
+
+
+def narrow_penalty(clear, cell):
+    """0 when the cell has CLEAR_WANT or more room to spare, up to 1 when it touches blocked."""
+    room = clear[cell] - PLAN_CELL            # free space between robot-centre cell and the wall
+    return max(0.0, (CLEAR_WANT - room) / CLEAR_WANT)
+
+
+def astar(blocked, s, g, clear=None):
+    """8-connected A* between planning cells s and g. Returns list of cells or None.
+    With `clear`, cells that squeeze close to obstacles cost more, so the route
+    takes a wider way round when there is one (and still squeezes when not)."""
+    n_i, n_j = blocked.shape
+    moves = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)]
+    openq = [(0.0, 0.0, s)]
+    best = {s: 0.0}
+    parent = {s: None}
+    done = set()
+    while openq:
+        _, cost, cur = heapq.heappop(openq)
+        if cur in done:
+            continue
+        done.add(cur)
+        if cur == g:
+            path = []
+            while cur is not None:
+                path.append(cur)
+                cur = parent[cur]
+            return path[::-1]
+        for di, dj in moves:
+            ni, nj = cur[0] + di, cur[1] + dj
+            if not (0 <= ni < n_i and 0 <= nj < n_j) or blocked[ni, nj]:
+                continue
+            if di != 0 and dj != 0 and (blocked[cur[0] + di, cur[1]] or blocked[cur[0], cur[1] + dj]):
+                continue                        # no cutting corners
+            step = math.hypot(di, dj)
+            if clear is not None:
+                step *= 1.0 + CLEAR_COST * narrow_penalty(clear, (ni, nj))
+            nc = cost + step
+            nxt = (ni, nj)
+            if nc < best.get(nxt, 1e18):
+                best[nxt] = nc
+                parent[nxt] = cur
+                h = math.hypot(g[0] - ni, g[1] - nj)
+                heapq.heappush(openq, (nc + h, nc, nxt))
+    return None
+
+
+def line_clear(blocked, a, b, clear=None):
+    """True if the straight line a -> b (metres) never touches a blocked cell.
+    With `clear`, the line must also keep as much room as CLEAR_WANT asks for
+    (but never more than its two end points already have)."""
+    need = 0.0
+    if clear is not None:
+        need = min(PLAN_CELL + CLEAR_WANT, clear[to_cell(a)], clear[to_cell(b)])
+    d = math.dist(a, b)
+    steps = max(2, int(d / (PLAN_CELL / 4.0)) + 1)
+    for k in range(steps + 1):
+        f = k / steps
+        p = (a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f)
+        c = to_cell(p)
+        if blocked[c]:
+            return False
+        if clear is not None and clear[c] < need - 1e-9:
+            return False
+    return True
+
+
+def simplify(blocked, pts, clear=None):
+    """Greedy shortcutting: jump to the farthest point we can see in a straight line."""
+    out = [pts[0]]
+    i = 0
+    while i < len(pts) - 1:
+        j = len(pts) - 1
+        while j > i + 1 and not line_clear(blocked, pts[i], pts[j], clear):
+            j -= 1
+        out.append(pts[j])
+        i = j
+    return out
+
+
 def plan_route(blocked, start):
     """start -> GOALS[0] -> GOALS[1] -> GOALS[2] on `blocked`.
     Returns [(t, x, y), ...] starting with (0.0, *start), or None."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO:
-    #   1. each leg: search the grid between two cells (A* is a good start;
-    #      nearest_free() gives a free start/end cell)
-    #   2. straighten the zig-zags where the straight line is clear
-    #   3. t = distance so far / PLAN_SPEED; on each goal add its point again
-    #      at t + GOAL_STOP; end exactly on each goal
-    pass
+    plan = [(0.0, float(start[0]), float(start[1]))]
+    t = 0.0
+    here = (float(start[0]), float(start[1]))
+    clear = clearance_map(blocked)
+
+    for goal in GOALS:
+        s_cell = nearest_free(blocked, here)
+        g_cell = nearest_free(blocked, goal)
+        if s_cell is None or g_cell is None:
+            return None
+        cells = astar(blocked, s_cell, g_cell, clear)
+        if cells is None:
+            print("DEBUG no A* path from %s to %s (cells %s -> %s)" % (here, goal, s_cell, g_cell))
+            cv2.imwrite("/tmp/dbg_4_blocked.png",
+                        cv2.resize(np.where(blocked.T, 0, 255).astype(np.uint8), (488, 488),
+                                   interpolation=cv2.INTER_NEAREST))
+            return None
+
+        pts = [to_world(c) for c in cells]
+        # use the true points when they sit in the very same cell
+        if to_cell(here) == s_cell:
+            pts[0] = here
+        if to_cell(goal) == g_cell:
+            pts[-1] = (float(goal[0]), float(goal[1]))
+        pts = simplify(blocked, pts, clear)
+        # always end exactly on the goal
+        if math.dist(pts[-1], goal) > 1e-9:
+            pts.append((float(goal[0]), float(goal[1])))
+        # and start exactly where we are
+        if math.dist(pts[0], here) > 1e-9:
+            pts.insert(0, here)
+
+        for a, b in zip(pts, pts[1:]):
+            d = math.dist(a, b)
+            if d < 1e-9:
+                continue
+            t += d / PLAN_SPEED
+            plan.append((t, b[0], b[1]))
+
+        # stop on the goal
+        t += GOAL_STOP
+        plan.append((t, float(goal[0]), float(goal[1])))
+        here = (float(goal[0]), float(goal[1]))
+
+    return plan
     ##################################################
 
 
@@ -227,9 +392,19 @@ class PathPlanner(Node):
     def to_path_msg(self, plan, start):
         """[(t, x, y), ...] and start (rclpy Time) -> nav_msgs/Path."""
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO: frame_id "odom" on the path and each PoseStamped; path stamp =
-        # start, each pose's stamp = start + Duration(seconds=t) (.to_msg()).
-        pass
+        path = Path()
+        path.header.frame_id = "odom"
+        path.header.stamp = start.to_msg()
+        for t, x, y in plan:
+            ps = PoseStamped()
+            ps.header.frame_id = "odom"
+            ps.header.stamp = (start + Duration(seconds=float(t))).to_msg()
+            ps.pose.position.x = float(x)
+            ps.pose.position.y = float(y)
+            ps.pose.position.z = 0.0
+            ps.pose.orientation.w = 1.0
+            path.poses.append(ps)
+        return path
         ##################################################
 
     def tick(self):
@@ -251,6 +426,19 @@ class PathPlanner(Node):
             for name, p in [("start", self.pose[robot])] + [("goal %d" % (k + 1), g) for k, g in enumerate(GOALS)]:
                 self.get_logger().error("  %s %s %s" % (name, p, "BLOCKED" if blocked[to_cell(p)] else "free"))
             return
+
+        # DEBUG: draw the plan on the camera picture -> /tmp/dbg_5_route.png
+        img = crop_arena(frame).copy()
+        px = ARENA_PIXELS / ARENA_SIZE
+        pts = [(int(r[1] * px), int(r[2] * px)) for r in route]
+        for a, b in zip(pts, pts[1:]):
+            cv2.line(img, a, b, (0, 0, 255), 2)
+        for p in pts:
+            cv2.circle(img, p, 4, (255, 0, 0), -1)
+        for k, g in enumerate(GOALS):
+            cv2.putText(img, str(k + 1), (int(g[0] * px) + 8, int(g[1] * px) - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+        cv2.imwrite("/tmp/dbg_5_route.png", img)
 
         start = self.get_clock().now() + Duration(seconds=START_DELAY)
         self.pubs[robot].publish(self.to_path_msg(route, start))

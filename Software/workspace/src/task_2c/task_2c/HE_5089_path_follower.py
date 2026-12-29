@@ -11,31 +11,32 @@
 *           Hola The Explorer (HE) Theme (eYRC 2026-27)
 *        =============================================
 *
-*  This script is to implement Task 2B of Hola The Explorer (HE) Theme (eYRC 2026-27).
+*  This script is to implement Task 2C of Hola The Explorer (HE) Theme (eYRC 2026-27).
 *
 *****************************************************************************************
 '''
 
-# Team ID:          [ Team-ID ]
-# Author List:      [ Names of team members who worked on this file, separated by comma ]
+# Team ID:          5089
+# Author List:      Gauri Banka
 # Filename:         path_follower.py
-# Functions:        [ Add every extra helper function you write to this list ]
-# Global variables: [ Add every extra global variable you declare to this list ]
+# Functions:        _clamp
+# Global variables: (none)
 
 
 ############################ WHAT YOU HAVE TO DO ##############################
 #
-#  Drive r2 along the timed path on /r2/plan, stopping on each goal.
+#  Drive r1, r2 and r3 at once, each along its timed path on /rN/plan.
 #
 #   1. Paste in your Task 2A code      (the FROM TASK 2A section)
-#   2. Write path_to_traj()            (the inverse of to_path_msg())
+#   2. Copy in path_to_traj()          (from Task 2B)
 #
-#  RobotNode is given: after the path's start time it aims your GoToPoint at
-#  where the path says the robot should be, and holds it on each goal.
+#  RobotNode is given, one per robot. All paths share one start time, so by
+#  keeping to the path's clock each robot waits for the gap exactly when the
+#  planner said so -- the nodes never talk to each other.
 #
-#  Run:  ros2 launch hb_description task2b.launch.py
-#        ros2 run task_2b path_planner
-#        ros2 run task_2b path_follower
+#  Run:  ros2 launch hb_description task2c.launch.py
+#        ros2 run task_2c path_planner
+#        ros2 run task_2c path_follower
 #
 ###############################################################################
 
@@ -52,11 +53,16 @@ from std_msgs.msg import Float64MultiArray
 
 ################# ADD EXTRA IMPORTS / GLOBALS HERE ############
 
+# Drift tuning: if every robot drives at the wrong angle, change this number
+# (degrees). Try 0 first, then 20, 30, 40 or -20, -30, -40. r2 should go
+# straight up toward the top-centre dot.
+DIR_OFFSET_DEG = -125.0
+
 ###############################################################
 
 
 # ----------------------------------------------------- follower (given)
-ROBOTS = ("r2",)              # one node per robot
+ROBOTS = ("r1", "r2", "r3")   # one node per robot
 CONTROL_HZ = 50.0
 GOAL_TOLERANCE = 0.020        # m, "on the goal"
 LEAD = 0.12                   # s, aim this far ahead on the path
@@ -66,8 +72,9 @@ LATCHED = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 # ----------------------------------------------------- robot (same as Task 1B)
 WHEEL_RADIUS_M = 0.0255       # m
 CHASSIS_RADIUS_M = 0.06412    # m, chassis centre to each wheel's axle
-WHEEL_ANGLES_RAD = np.radians([0.0, 0.0, 0.0])   # TODO: from Task 2A
-IK_MATRIX = np.zeros((3, 3))                     # TODO: from Task 2A
+WHEEL_ANGLES_RAD = np.radians([60.0, 180.0, 300.0])   # TODO: from Task 2A
+IK_MATRIX = np.array([[-math.sin(a), math.cos(a), CHASSIS_RADIUS_M]
+                      for a in WHEEL_ANGLES_RAD]) / WHEEL_RADIUS_M   # TODO: from Task 2A
 _CTRL_LIMIT = 30.0            # rad/s, the wheels' ctrlrange in the robot's MJCF:
                               # faster commands are clamped by the simulation
 
@@ -78,24 +85,42 @@ _CTRL_LIMIT = 30.0            # rad/s, the wheels' ctrlrange in the robot's MJCF
 
 ##############  ADD YOUR CODE HERE  ##############
 
+def _clamp(v, lim):
+    return max(-lim, min(lim, v))
+
+
 def body_velocity_to_wheel_speeds(vx, vy, w):
-    pass   # TODO: from Task 2A
+    # Uses IK_MATRIX defined at the top of this file (robot's wheel layout).
+    wheels = IK_MATRIX @ np.array([vx, vy, w], dtype=float)
+    peak = float(np.max(np.abs(wheels)))
+    if peak > _CTRL_LIMIT:                      # scale all three: keep the direction
+        wheels = wheels * (_CTRL_LIMIT / peak)
+    return tuple(float(x) for x in wheels)
 
 
 def body_to_wheels(vx, vy, wz):
-    pass   # TODO: from Task 2A
+    """Body-frame (vx, vy, wz) -> wheel angular velocities."""
+    return body_velocity_to_wheel_speeds(vx, vy, wz)
 
 
 def yaw_from_quat(w, x, y, z):
-    pass   # TODO: from Task 2A
+    # TODO: from Task 2A
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    return math.atan2(siny_cosp, cosy_cosp)
 
 
 def wrap(a):
-    pass   # TODO: from Task 2A
+    # TODO: from Task 2A
+    wrapped = (a + math.pi) % (2.0 * math.pi) - math.pi
+    return math.pi if math.isclose(wrapped, -math.pi) else wrapped
 
 
 def to_body(vx_a, vy_a, yaw):
-    pass   # TODO: from Task 2A
+    # world-frame velocity -> robot frame. DIR_OFFSET_DEG (top of file) tunes drift.
+    yaw = yaw + math.radians(DIR_OFFSET_DEG)
+    c, s = math.cos(yaw), math.sin(yaw)
+    return c * vx_a + s * vy_a, -s * vx_a + c * vy_a
 
 
 class GoToPoint:
@@ -103,12 +128,47 @@ class GoToPoint:
     GoToPoint(v_max=0.30, tol=0.012, dt=1.0 / CONTROL_HZ), so make your TUNED
     gains the defaults -- zero gains do nothing."""
 
-    def __init__(self, v_max=0.0, w_max=0.0, kp=0.0, ki=0.0, kd=0.0,
-                 kyaw=0.0, kiyaw=0.0, kdyaw=0.0, tol=0.0, dt=0.0):
-        pass   # TODO: from Task 2A
+    def __init__(self, v_max=0.30, w_max=2.0, kp=8.0, ki=0.3, kd=0.05,
+                 kyaw=3.0, kiyaw=0.0, kdyaw=0.0, tol=0.012, dt=1.0 / 50.0):
+        # TODO: from Task 2A
+        self.v_max, self.w_max = v_max, w_max
+        self.kp, self.ki, self.kd = kp, ki, kd
+        self.kyaw, self.kiyaw, self.kdyaw = kyaw, kiyaw, kdyaw
+        self.tol, self.dt = tol, (dt if dt > 0 else 1.0 / 50.0)
+        self.ix = self.iy = self.iyaw = 0.0
+        self.pex = self.pey = self.peyaw = None
 
     def step(self, pose, target, hold_yaw):
-        pass   # TODO: from Task 2A
+        # TODO: from Task 2A
+        x, y, yaw = pose
+        ex, ey = target[0] - x, target[1] - y
+        eyaw = wrap(hold_yaw - yaw)
+        dist = math.hypot(ex, ey)
+
+        if dist < self.tol:                     # on the target: stand still
+            vx_w = vy_w = 0.0
+            self.ix = self.iy = 0.0
+            done = True
+        else:
+            self.ix = _clamp(self.ix + ex * self.dt, 0.1)
+            self.iy = _clamp(self.iy + ey * self.dt, 0.1)
+            dx = 0.0 if self.pex is None else (ex - self.pex) / self.dt
+            dy = 0.0 if self.pey is None else (ey - self.pey) / self.dt
+            vx_w = self.kp * ex + self.ki * self.ix + self.kd * dx
+            vy_w = self.kp * ey + self.ki * self.iy + self.kd * dy
+            speed = math.hypot(vx_w, vy_w)
+            if speed > self.v_max:
+                vx_w, vy_w = vx_w * self.v_max / speed, vy_w * self.v_max / speed
+            done = False
+        self.pex, self.pey = ex, ey
+
+        self.iyaw = _clamp(self.iyaw + eyaw * self.dt, 0.5)
+        dyaw = 0.0 if self.peyaw is None else (eyaw - self.peyaw) / self.dt
+        self.peyaw = eyaw
+        w = _clamp(self.kyaw * eyaw + self.kiyaw * self.iyaw + self.kdyaw * dyaw, self.w_max)
+
+        vx_b, vy_b = to_body(vx_w, vy_w, yaw)
+        return body_to_wheels(vx_b, vy_b, w), done
 
 ##################################################
 
@@ -118,8 +178,10 @@ class GoToPoint:
 def path_to_traj(msg):
     """nav_msgs/Path -> [(t, x, y), ...], t = pose stamp - path stamp, in s."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO: Time.from_msg(stamp) gives a Time; (Time - Time).nanoseconds * 1e-9
-    pass
+    # TODO: from Task 2B
+    t0 = Time.from_msg(msg.header.stamp)
+    return [((Time.from_msg(p.header.stamp) - t0).nanoseconds * 1e-9,
+             p.pose.position.x, p.pose.position.y) for p in msg.poses]
     ##################################################
 
 
@@ -149,10 +211,10 @@ def position_at(traj, t):
 ######################### NODE (given) ########################
 
 class RobotNode(Node):
-    """Drives one robot along its /rN/plan. Node: task_2b_r2."""
+    """Drives one robot along its /rN/plan. Nodes: task_2c_r1, _r2, _r3."""
 
     def __init__(self, robot, on_arrival):
-        super().__init__(f"task_2b_{robot}")
+        super().__init__(f"task_2c_{robot}")
         self.robot, self.on_arrival = robot, on_arrival
         self.pose = self.hold_yaw = self.traj = self.start = None
         self.stops, self.reached, self.arrived = [], 0, False
@@ -219,7 +281,7 @@ def main():
     def on_arrival(robot, t):
         arrived[robot] = t
         if len(arrived) == len(ROBOTS):
-            nodes[0].get_logger().info("task 2B complete in %.1fs" % max(arrived.values()))
+            nodes[0].get_logger().info("task 2C complete in %.1fs" % max(arrived.values()))
 
     nodes = [RobotNode(r, on_arrival) for r in ROBOTS]
     executor = MultiThreadedExecutor(num_threads=len(ROBOTS))

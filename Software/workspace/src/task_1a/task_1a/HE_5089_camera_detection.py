@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 # Copyright (c) 2026 e-Yantra, IIT Bombay. All rights reserved.
 # These simulation files and source code are the intellectual property of e-Yantra,
 # IIT Bombay, provided solely for eYRC 2026-27 (Theme: Hola The Explorer).
@@ -16,26 +17,24 @@
 *****************************************************************************************
 '''
 
-# Team ID:          [ Team-ID ]
-# Author List:      [ Names of team members who worked on this file, separated by comma ]
+# Team ID:          [ eYRC#5089]
+# Author List:      [ Haripriya,Gauri Banka ]
 # Filename:         camera_detection.py
 # Functions:        centre_of_quad(), find_trapezoids(), main()
-#                   [ Add every extra helper function you write to this list ]
 # Global variables: STREAM_URL, WINDOW, BINARY_WINDOW, FPS_WINDOW, ARENA_*, SAND_DISTANCE,
 #                   HOUGH_*, MIN_TRAPEZOID_AREA, PARALLEL_TOLERANCE_DEG, REPORT_PERIOD_SEC
-#                   [ Add every extra global variable you declare to this list ]
 # Service Clients:  pixel_to_world  ->  shape_interface/srv/PixelToWorld
 
 
 import math
 import time
 from collections import deque
-
-import cv2
+import cv2 
 import numpy as np
 import rclpy
 from rclpy.node import Node
 from shape_interface.srv import PixelToWorld
+
 
 ###############################################################
 
@@ -147,12 +146,29 @@ def centre_of_quad(corners):
 
     ##############  ADD YOUR CODE HERE  ##############
 
-    ##################################################
+    corners = np.asarray(corners, dtype=np.float64)
+
+    x = corners[:, 0]
+    y = corners[:, 1]
+
+    # Shoelace formula
+    cross = x * np.roll(y, -1) - y * np.roll(x, -1)
+
+    area_twice = np.sum(cross)
+
+    # Degenerate polygon
+    if abs(area_twice) < 1e-9:
+        return None, None
+
+    cx = np.sum((x + np.roll(x, -1)) * cross) / (3 * area_twice)
+
+    cy = np.sum((y + np.roll(y, -1)) * cross) / (3 * area_twice)
 
     return cx, cy
 
 
 ##############################################################
+
 def find_trapezoids(frame):
     """
     Purpose:
@@ -163,6 +179,7 @@ def find_trapezoids(frame):
 
       1. CROP to the arena rectangle (ARENA_X0 .. ARENA_Y1). Work on the crop
          from here on and remember to add the offset back at the end.
+         
 
       2. BUILD A MASK of "everything that is not floor".
          Do NOT use a plain HSV hue range: the three funnels are cyan, green
@@ -245,10 +262,93 @@ def find_trapezoids(frame):
 
     ##############  ADD YOUR CODE HERE  ##############
 
-    ##################################################
+    cropped_frame = frame[24:695 , 304:975]
+    # cv2.imshow('cropped frame',cropped_frame)
+    # blank = np.zeros(cropped_frame.shape[:2],np.uint8)
+    #cv2.imshow('for trapozoid',blank)
+    lab = cv2.cvtColor(cropped_frame,cv2.COLOR_BGR2LAB)
+    l,a,b = cv2.split(lab)
+    sand_l = np.bincount(l.ravel()).argmax()
+    sand_a = np.bincount(a.ravel()).argmax()
+    sand_b = np.bincount(b.ravel()).argmax()
+    sand_color = np.array([sand_l,sand_a,sand_b],dtype=np.float32)
+    lab_float= lab.astype(np.float32)
+    dist = np.linalg.norm(lab_float-sand_color,axis=2)
+    mask = (dist>SAND_DISTANCE).astype(np.uint8)*255
+    kernel= np.ones((3,3),np.uint8)
+    mask1 = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,kernel)
+    # cv2.imshow('clean mask',mask1)
+    edges = cv2.Canny(mask1,50,150)
+    # cv2.imshow('edges',edges)
+    lines = cv2.HoughLinesP(edges,1,np.pi/180,threshold=HOUGH_THRESHOLD,minLineLength=HOUGH_MIN_LENGTH,maxLineGap=HOUGH_MAX_GAP)
+    scratch = np.zeros_like(mask1)
+    if lines is not None:
+        lines = lines.reshape(-1,4)
+        for  x1,y1,x2,y2 in lines:
+            cv2.line(scratch,(x1,y1),(x2,y2),255,3)
+    kernel2 = np.ones((5, 5), np.uint8)
+    scratch = cv2.morphologyEx(scratch,cv2.MORPH_CLOSE,kernel2)
+    #cv2.imshow('stratch',scratch)
+    contours, hierarchy = cv2.findContours(scratch,cv2.RETR_CCOMP,cv2.CHAIN_APPROX_SIMPLE)
+    for i, contour in enumerate(contours):
+        if hierarchy[0][i][3] == -1:
+            continue
+        area = cv2.contourArea(contour)
+        if area < MIN_TRAPEZOID_AREA:
+            continue
+        epsilon = 0.03 * cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour,epsilon,True)
+        if len(approx) != 4:
+            continue
+        if not cv2.isContourConvex(approx):
+            continue
+        corners = approx[:, 0, :].astype(np.float64)
 
+        if not is_trapezoid(corners):
+            continue
+
+        corners[:, 0] += ARENA_X0
+        corners[:, 1] += ARENA_Y0
+
+        cx, cy = centre_of_quad(corners)
+        if cx is None or cy is None:
+            continue
+        trapezoids.append((cx,cy,corners))
+
+        corners_int = np.round(corners).astype(np.int32)
+        cv2.polylines(binary,[corners_int],True,255,2)
+
+    if len(trapezoids) != 3:
+        print(f"WARNING: detected {len(trapezoids)} trapezoids, expected 3")
+
+    type(frame)
     return binary, trapezoids
 
+  
+
+def angle_difference(a, b):
+    d = abs(a - b) % 180.0
+
+    if d > 90.0:
+        d = 180.0 - d
+
+    return d
+
+def is_trapezoid(corners):
+    corners = np.asarray(corners, dtype=np.float64)
+
+    # Side vectors
+    sides = np.roll(corners, -1, axis=0) - corners
+
+    # Side angles
+    angles = np.degrees(np.arctan2(sides[:, 1], sides[:, 0]))
+
+    pair_02 = (angle_difference(angles[0], angles[2])<= PARALLEL_TOLERANCE_DEG)
+
+    pair_13 = (angle_difference(angles[1], angles[3])<= PARALLEL_TOLERANCE_DEG)
+
+    # EXACTLY ONE pair must be parallel
+    return pair_02 != pair_13
 
 ##############################################################
 def main():
@@ -309,6 +409,7 @@ def main():
             fps = (len(stamps) - 1) / span if span > 0 else 0.0
 
         binary, trapezoids = find_trapezoids(frame)
+        cv2.imwrite("HE_5089_binary.png", binary)
 
         # overlay: red outline + yellow centre dot for every detection
         for cx, cy, corners in trapezoids:
@@ -332,9 +433,16 @@ def main():
             for cx, cy, _ in sorted(trapezoids, key=lambda t: (t[1], t[0])):
 
                 ##############  ADD YOUR CODE HERE  ##############
-                #
+                print(f"pixel ({cx:.2f}, {cy:.2f})") 
                 # Convert this one pixel centre to world coordinates:
-                #
+                request = PixelToWorld.Request()
+                request.pixel_x = float(cx)
+                request.pixel_y = float(cy)
+                future = client.call_async(request)
+
+                rclpy.spin_until_future_complete(node,future,timeout_sec=1.0)
+                result = future.result()
+                
                 #   a. Build a PixelToWorld.Request() and fill in its
                 #      `pixel_x` and `pixel_y` fields (they are float64 --
                 #      cast, or the service call will reject them).
@@ -349,9 +457,15 @@ def main():
                 #                                            .world_y, in metres
                 #
                 # Suggested output format:
-                #   print(f"  pixel ({cx:7.2f}, {cy:7.2f})  ->  "
-                #         f"world ({wx:6.3f}, {wy:6.3f}) m")
-                #
+
+                if result is None:
+                    print("world conversion timed out")
+
+                elif not result.success:
+                    print(f"world conversion failed: {result.message}")
+
+                else:
+                    print(f"pixel ({cx:.2f}, {cy:.2f}) -> "f"world ({result.world_x:.3f}, {result.world_y:.3f}) m")
                 # The service definition is in
                 #   src/shape_interface/srv/PixelToWorld.srv
                 # Read it -- it tells you the exact field names.
@@ -362,7 +476,7 @@ def main():
 
         if (cv2.waitKey(1) & 0xFF) == ord('q'):
             break
-
+       
     cap.release()
     cv2.destroyAllWindows()
     node.destroy_node()
@@ -372,3 +486,5 @@ def main():
 ##############################################################
 if __name__ == "__main__":
     main()
+
+

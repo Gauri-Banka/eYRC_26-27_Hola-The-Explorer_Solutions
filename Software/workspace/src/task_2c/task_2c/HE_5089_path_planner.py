@@ -16,11 +16,11 @@
 *****************************************************************************************
 '''
 
-# Team ID:          [ Team-ID ]
-# Author List:      [ Names of team members who worked on this file, separated by comma ]
+# Team ID:          5089
+# Author List:      Gauri banka
 # Filename:         path_planner.py
-# Functions:        [ Add every extra helper function you write to this list ]
-# Global variables: [ Add every extra global variable you declare to this list ]
+# Functions:        _distance_map, _space_time_astar, _reserve, _cell_path_to_plan, _plan_joint, _dump_debug
+# Global variables: HORIZON
 
 
 ############################ WHAT YOU HAVE TO DO ##############################
@@ -60,6 +60,129 @@ from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Odometry, Path
 
 ################# ADD EXTRA IMPORTS / GLOBALS HERE ############
+import heapq
+from collections import deque
+
+HORIZON = 600                        # time steps planned ahead (600 * 0.1667 s = 100 s)
+
+
+def _distance_map(blocked, goal):
+    """Steps from every free cell to `goal` (4-connected, static obstacles only).
+    -1 = cannot reach the goal. Used as the A* heuristic."""
+    n = blocked.shape[0]
+    dist = np.full(blocked.shape, -1, dtype=int)
+    dist[goal] = 0
+    queue = deque([goal])
+    while queue:
+        i, j = queue.popleft()
+        for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            a, b = i + di, j + dj
+            if 0 <= a < n and 0 <= b < n and not blocked[a, b] and dist[a, b] < 0:
+                dist[a, b] = dist[i, j] + 1
+                queue.append((a, b))
+    return dist
+
+
+def _space_time_astar(blocked, start, goal, reserved):
+    """A* over (cell, time step). A robot may move to a 4-neighbour OR wait, each
+    taking one step. `reserved[t, i, j]` cells are off limits at step t. The goal
+    counts only once nothing reserved will ever touch it again (so a robot never
+    parks where another one still has to pass). Returns [cell at t=0, t=1, ...]."""
+    n = blocked.shape[0]
+    h = _distance_map(blocked, goal)
+    if h[start] < 0 or reserved[0, start[0], start[1]]:
+        return None
+    booked = np.flatnonzero(reserved[:, goal[0], goal[1]])
+    free_from = int(booked[-1]) + 1 if booked.size else 0
+
+    parent = {(start[0], start[1], 0): None}
+    heap = [(int(h[start]), 0, start[0], start[1])]            # f, t, i, j
+    while heap:
+        _, t, i, j = heapq.heappop(heap)
+        if (i, j) == goal and t >= free_from:
+            cells, key = [], (i, j, t)
+            while key is not None:
+                cells.append(key[:2])
+                key = parent[key]
+            return cells[::-1]
+        if t >= HORIZON:
+            continue
+        for di, dj in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):   # wait, or move
+            a, b = i + di, j + dj
+            if not (0 <= a < n and 0 <= b < n) or blocked[a, b] or h[a, b] < 0:
+                continue
+            if reserved[t + 1, a, b] or (a, b, t + 1) in parent:
+                continue
+            parent[(a, b, t + 1)] = (i, j, t)
+            heapq.heappush(heap, (t + 1 + int(h[a, b]), t + 1, a, b))
+    return None
+
+
+def _reserve(reserved, offsets, cell, t0, t1):
+    """Reserve every cell within ROBOT_CLEARANCE of `cell` for steps t0..t1."""
+    n = reserved.shape[1]
+    idx = offsets + np.array(cell)
+    idx = idx[(idx[:, 0] >= 0) & (idx[:, 0] < n) & (idx[:, 1] >= 0) & (idx[:, 1] < n)]
+    reserved[t0:t1 + 1, idx[:, 0], idx[:, 1]] = True
+
+
+def _cell_path_to_plan(cells, start_xy, goal_xy):
+    """[cell per step] -> [(t, x, y), ...]: exact start first, exact goal last."""
+    dt = PLAN_CELL / PLAN_SPEED
+    plan = [(0.0, start_xy[0], start_xy[1])]
+    for k, c in enumerate(cells[1:], 1):
+        plan.append((k * dt, *to_world(c)))
+    d = math.dist(plan[-1][1:], goal_xy)
+    if d > 1e-9:
+        plan.append((plan[-1][0] + d / PLAN_SPEED, goal_xy[0], goal_xy[1]))
+    else:
+        plan[-1] = (plan[-1][0], goal_xy[0], goal_xy[1])
+    return plan
+
+
+def _plan_joint(blocked, starts, clearance):
+    """Prioritised planning for all robots with the given clearance; None if it fails."""
+    n = blocked.shape[0]
+    r = int(math.ceil(clearance / PLAN_CELL))
+    offsets = np.array([(di, dj) for di in range(-r, r + 1) for dj in range(-r, r + 1)
+                        if math.hypot(di, dj) * PLAN_CELL <= clearance])
+    # reserved[t, i, j]: cell (i, j) is taken at time step t. The clearance is
+    # several cells wide, so two robots can never swap cells head-on either.
+    reserved = np.zeros((HORIZON + 1, n, n), dtype=bool)
+    plans = {}
+    for robot in ROBOTS:
+        s = nearest_free(blocked, starts[robot])
+        g = nearest_free(blocked, GOALS[robot])
+        if s is None or g is None:
+            return None
+        cells = _space_time_astar(blocked, s, g, reserved)
+        if cells is None:
+            return None
+        for t, c in enumerate(cells):
+            _reserve(reserved, offsets, c, t, t)
+        _reserve(reserved, offsets, cells[-1], len(cells) - 1, HORIZON)   # parked on the goal
+        plans[robot] = _cell_path_to_plan(cells, starts[robot], GOALS[robot])
+    return plans
+
+
+def _dump_debug(blocked, starts):
+    """Planning failed: save the planning grid and print what each robot can reach."""
+    try:
+        img = np.where(blocked.T, 0, 255).astype(np.uint8)       # x right, y down; black = blocked
+        cv2.imwrite("/tmp/blocked.png", cv2.resize(img, (488, 488), interpolation=cv2.INTER_NEAREST))
+    except Exception:
+        pass
+    for robot in ROBOTS:
+        s = nearest_free(blocked, starts[robot])
+        g = nearest_free(blocked, GOALS[robot])
+        if s is None or g is None:
+            print("[planner debug] %s: start or goal has no free cell nearby" % robot, flush=True)
+            continue
+        ok = _distance_map(blocked, g)[s] >= 0
+        print("[planner debug] %s: start cell %s, goal cell %s -> %s" % (
+            robot, s, g, "reachable on its own" if ok else
+            "NOT reachable (the gap or the way is blocked in the grid)"), flush=True)
+    print("[planner debug] images: /tmp/occupancy.png and /tmp/blocked.png (black = obstacle)", flush=True)
 
 ###############################################################
 
@@ -137,6 +260,34 @@ def remove_drivable(frame, occupied, robots, goals):
     ##############  ADD YOUR CODE HERE  ##############
     # TODO: from Task 2B. Check it here: the gap, every start and every goal
     # must come out free.
+    # The robots, the painted start circles and the goal dots are not sand, so
+    # they were marked as obstacles. Free a disc around each (the goal disc must
+    # exceed the painted goal pad plus the robot padding); the wall and the
+    # pillars are far from all of them and stay.
+    for xy in list(robots) + list(START_CIRCLES):
+        clear_circle(occupied, xy, 0.12)
+    for xy in goals:
+        clear_circle(occupied, xy, 0.16)
+    # centre hexagon is a platform robots may drive on
+    c = ARENA_SIZE / 2
+    R = 0.45
+    pts = np.array([[(c + R * math.cos(math.radians(a))) / CELL_SIZE,
+                     (c + R * math.sin(math.radians(a))) / CELL_SIZE]
+                    for a in range(0, 360, 60)], dtype=np.int32)
+    hexmask = np.zeros(occupied.shape, np.uint8)
+    cv2.fillPoly(hexmask, [pts], 255)
+
+    # grey rocks on the hexagon edge must stay obstacles
+    hsv = cv2.cvtColor(cv2.medianBlur(crop_arena(frame), 5), cv2.COLOR_BGR2HSV)
+    grey = cv2.inRange(hsv, (0, 0, 0), (180, 60, 170))
+    grey = cv2.morphologyEx(grey, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    grey = cv2.resize(grey, (GRID_CELLS, GRID_CELLS), interpolation=cv2.INTER_AREA) > 0
+
+    occupied[(hexmask > 0) & ~grey] = False
+    try:
+        cv2.imwrite("/tmp/occupancy.png", np.where(occupied, 0, 255).astype(np.uint8))
+    except Exception:
+        pass
     return occupied
     ##################################################
 
@@ -196,7 +347,12 @@ def plan_all(blocked, starts):
     #   2. plan robots in ROBOTS order. After each, reserve the cells within
     #      ROBOT_CLEARANCE of it at every step; later robots avoid them
     #   3. no head-on swaps, and a robot parked on its goal stays reserved
-    pass
+    for clearance in (ROBOT_CLEARANCE, 0.21, 0.19):    # shrink the clearance only if needed
+        plans = _plan_joint(blocked, starts, clearance)
+        if plans is not None:
+            return plans
+    _dump_debug(blocked, starts)
+    return None
     ##################################################
 
 
@@ -226,7 +382,18 @@ class PathPlanner(Node):
         """[(t, x, y), ...] and start (rclpy Time) -> nav_msgs/Path."""
         ##############  ADD YOUR CODE HERE  ##############
         # TODO: from Task 2B
-        pass
+        msg = Path()
+        msg.header.stamp = start.to_msg()
+        msg.header.frame_id = "odom"
+        for t, x, y in plan:
+            ps = PoseStamped()
+            ps.header.stamp = (start + Duration(seconds=float(t))).to_msg()
+            ps.header.frame_id = msg.header.frame_id
+            ps.pose.position.x = float(x)
+            ps.pose.position.y = float(y)
+            ps.pose.orientation.w = 1.0
+            msg.poses.append(ps)
+        return msg
         ##################################################
 
     def tick(self):

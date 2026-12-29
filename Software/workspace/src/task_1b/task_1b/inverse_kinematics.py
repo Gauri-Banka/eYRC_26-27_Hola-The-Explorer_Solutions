@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+"""
+
 # Copyright (c) 2026 e-Yantra, IIT Bombay. All rights reserved.
 # These simulation files and source code are the intellectual property of e-Yantra,
 # IIT Bombay, provided solely for eYRC 2026-27 (Theme: Hola The Explorer).
@@ -15,7 +18,6 @@
 *****************************************************************************************
 '''
 
-#!/usr/bin/env python3
 """
 This node subscribes to /cmd_vel (geometry_msgs/Twist: linear.x=vx,
 linear.y=vy, angular.z=w) and is supposed to publish the three wheel
@@ -88,7 +90,16 @@ def body_velocity_to_wheel_speeds(vx, vy, w):
     you have your inverse kinematics.
     """
     # ----- YOUR CODE HERE -----------------------------------------------
-    raise NotImplementedError("TODO: implement body_velocity_to_wheel_speeds")
+    # v_drive_i = vx cos α_i + vy sin α_i + R w  (axle radial ⇒ rot term = +R w)
+    body = np.array([vx, vy, w], dtype=float)
+    ik = np.column_stack(
+        (
+            np.cos(WHEEL_ANGLES_RAD),
+            np.sin(WHEEL_ANGLES_RAD),
+            np.full(3, CHASSIS_RADIUS_M),
+        )
+    )
+    return (ik @ body) / WHEEL_RADIUS_M
     # ----------------------------------------------------------------------
 
 
@@ -121,3 +132,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+```

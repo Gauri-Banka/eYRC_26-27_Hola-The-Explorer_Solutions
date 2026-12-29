@@ -20,30 +20,36 @@ from shape_interface.srv import GetShape
 
 # Wheel <-> body-velocity mapping, columns are [left, right, back] wheel
 # speed (rad/s); rows are body frame [vx, vy, wz] per unit wheel speed.
+# Derived from the Task 1B IK: wheels = (1/r)[cos α, sin α, R] @ body,
+# with α = [30°, 150°, 270°], r = 0.0255 m, R = 0.06412 m.
 _WHEEL_TO_BODY = np.array([
-    [0.0, 0.0, 0.0],  # vx per unit [left, right, back] wheel speed
-    [0.0, 0.0, 0.0],  # vy per unit [left, right, back] wheel speed
-    [0.0, 0.0, 0.0],  # wz per unit [left, right, back] wheel speed
+    [0.014722431864, -0.014722431864,  0.0],
+    [0.0085,          0.0085,         -0.017],
+    [0.132563942608,  0.132563942608,  0.132563942608],
 ])
 _BODY_TO_WHEEL = np.linalg.inv(_WHEEL_TO_BODY)
-_CTRL_LIMIT = 0.0      # rad/s, matches lekiwi.xml actuator ctrlrange
+_CTRL_LIMIT = 30.0      # rad/s, matches lekiwi.xml actuator ctrlrange
 
-WAYPOINT_TOLERANCE = 0.0   # metres
+WAYPOINT_TOLERANCE = 0.03   # metres
 CIRCLE_SEGMENTS     = 36
-POSITION_KP         = 0.0
-YAW_HOLD_KP         = 0.0
-CONTROL_PERIOD      = 0.0  
+POSITION_KP         = 1.5
+YAW_HOLD_KP         = 2.0
+CONTROL_PERIOD      = 0.05
 
 def body_to_wheels(vx, vy, wz):
     """Body-frame (vx, vy, wz) -> wheel angular velocities [left, right, back]."""
-    # TODO: convert body velocity to wheel speeds using _BODY_TO_WHEEL,
-    # clip each wheel to [-_CTRL_LIMIT, _CTRL_LIMIT], return as a list.
-    pass
+    wheels = _BODY_TO_WHEEL @ np.array([vx, vy, wz], dtype=float)
+    return np.clip(wheels, -_CTRL_LIMIT, _CTRL_LIMIT).tolist()
 
 
 def yaw_from_quat(w, x, y, z):
-    # TODO: convert quaternion to yaw (radians).
-    pass
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    return math.atan2(siny_cosp, cosy_cosp)
+
+
+def _wrap_angle(angle):
+    return (angle + math.pi) % (2.0 * math.pi) - math.pi
 
 
 def _regular_polygon(cx, cy, n_sides, side_length, start_angle=math.pi / 2):
@@ -104,8 +110,17 @@ class ShapeController(Node):
         self.start_pose = None  # (x, y, yaw), recorded on first odom message
         self.wp_index = 0
         self.done = False
-#Add the publsiher and subscriber scripts
-    
+
+        self.cmd_pub = self.create_publisher(Float64MultiArray, "/wheel_commands", 10)
+        self.create_subscription(Odometry, "/odom", self._odom_cb, 10)
+
+        shape_name, self.waypoints = self._request_shape()
+        self.get_logger().info(
+            f"Tracing {shape_name} with {len(self.waypoints)} waypoints "
+            f"at up to {self.speed:.2f} m/s."
+        )
+        self.create_timer(CONTROL_PERIOD, self._control_step)
+
     def _request_shape(self):
         client = self.create_client(GetShape, "get_shape")
         while not client.wait_for_service(timeout_sec=2.0):
@@ -122,9 +137,12 @@ class ShapeController(Node):
         return response.shape_name, build_waypoints(response.shape_name, list(response.data))
 
     def _odom_cb(self, msg):
-        # TODO: extract (x, y, yaw) from msg.pose.pose into self.pose,
-        # and record self.start_pose on the first callback.
-        pass
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        yaw = yaw_from_quat(q.w, q.x, q.y, q.z)
+        self.pose = (p.x, p.y, yaw)
+        if self.start_pose is None:
+            self.start_pose = self.pose
 
     def _publish(self, wheels):
         self.cmd_pub.publish(Float64MultiArray(data=wheels))
@@ -133,11 +151,41 @@ class ShapeController(Node):
         if self.done or self.pose is None:
             return
 
-        # TODO: drive toward self.waypoints[self.wp_index], advance
-        # wp_index on arrival (within WAYPOINT_TOLERANCE), set self.done
-        # and stop when all waypoints are reached, then call
-        # self._publish(body_to_wheels(vx, vy, wz)) each step.
-        pass
+        x, y, yaw = self.pose
+        gx, gy = self.waypoints[self.wp_index]
+        ex_w = gx - x
+        ey_w = gy - y
+        dist = math.hypot(ex_w, ey_w)
+
+        if dist < WAYPOINT_TOLERANCE:
+            self.wp_index += 1
+            if self.wp_index >= len(self.waypoints):
+                self.done = True
+                self._publish([0.0, 0.0, 0.0])
+                self.get_logger().info("Finished tracing shape.")
+                return
+            gx, gy = self.waypoints[self.wp_index]
+            ex_w = gx - x
+            ey_w = gy - y
+            dist = math.hypot(ex_w, ey_w)
+
+        # World-frame error -> body frame (holonomic).
+        c, s = math.cos(yaw), math.sin(yaw)
+        ex_b =  c * ex_w + s * ey_w
+        ey_b = -s * ex_w + c * ey_w
+
+        vx = POSITION_KP * ex_b
+        vy = POSITION_KP * ey_b
+        speed = math.hypot(vx, vy)
+        if speed > self.speed > 0.0:
+            scale = self.speed / speed
+            vx *= scale
+            vy *= scale
+
+        yaw_err = _wrap_angle(self.start_pose[2] - yaw)
+        wz = YAW_HOLD_KP * yaw_err
+
+        self._publish(body_to_wheels(vx, vy, wz))
 
 
 def main():
@@ -160,3 +208,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

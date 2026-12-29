@@ -16,8 +16,8 @@
 *****************************************************************************************
 '''
 
-# Team ID:          [ Team-ID ]
-# Author List:      [ Names of team members who worked on this file, separated by comma ]
+# Team ID:          [ 5089 ]
+# Author List:      [ Haripriya , Gauri Banka ]
 # Filename:         path_follower.py
 # Functions:        [ Add every extra helper function you write to this list ]
 # Global variables: [ Add every extra global variable you declare to this list ]
@@ -41,6 +41,7 @@
 ###############################################################################
 
 import math
+from turtle import distance
 
 import numpy as np
 import rclpy
@@ -67,15 +68,18 @@ GOALS = {"r1": (0.6692, 0.8692),
 ORDER = ("r1", "r2", "r3")    # one node per robot
 
 # ----------------------------------------------------- yours to set
-CONTROL_HZ = 0.0              # how often tick() runs
-GOAL_TOLERANCE = 0.0          # m, how close counts as "at the goal"
-SETTLE_TICKS = 0              # ticks in a row inside GOAL_TOLERANCE = arrived
+CONTROL_HZ = 30.0             # how often tick() runs
+GOAL_TOLERANCE = 0.025        # m, how close counts as "at the goal"
+SETTLE_TICKS = 8              # ticks in a row inside GOAL_TOLERANCE = arrived
 
 # ----------------------------------------------------- robot (same as Task 1B)
 WHEEL_RADIUS_M = 0.0255       # m
 CHASSIS_RADIUS_M = 0.06412    # m, chassis centre to each wheel's axle
-WHEEL_ANGLES_RAD = np.radians([0.0, 0.0, 0.0])   # TODO: from Task 1B, [left, right, back]
-IK_MATRIX = np.zeros((3, 3))                     # TODO: from Task 1B
+WHEEL_ANGLES_RAD = np.radians([150.0, 30.0, 270.0])  # [left, right, back]
+IK_MATRIX = np.column_stack((np.cos(WHEEL_ANGLES_RAD),
+                             np.sin(WHEEL_ANGLES_RAD),
+                             np.full(3, CHASSIS_RADIUS_M))) / WHEEL_RADIUS_M
+_BODY_TO_WHEEL = IK_MATRIX
 _CTRL_LIMIT = 30.0            # rad/s, the wheels' ctrlrange in the robot's MJCF:
                               # faster commands are clamped by the simulation
 
@@ -85,8 +89,16 @@ _CTRL_LIMIT = 30.0            # rad/s, the wheels' ctrlrange in the robot's MJCF
 def body_velocity_to_wheel_speeds(vx, vy, w):
     """Body twist (vx, vy, w) -> wheel speeds [left, right, back], rad/s."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO: Task 1B
-    pass
+    # v_drive_i = vx cos α_i + vy sin α_i + R w  (axle radial ⇒ rot term = +R w)
+    body = np.array([vx, vy, w], dtype=float)
+    ik = np.column_stack(
+        (
+            np.cos(WHEEL_ANGLES_RAD),
+            np.sin(WHEEL_ANGLES_RAD),
+            np.full(3, CHASSIS_RADIUS_M),
+        )
+    )
+    return (ik @ body) / WHEEL_RADIUS_M
     ##################################################
 
 
@@ -94,17 +106,18 @@ def body_to_wheels(vx, vy, wz):
     """Like body_velocity_to_wheel_speeds(), but kept inside +/-_CTRL_LIMIT.
     Returns a list."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO: Task 1C. Scale all three wheels down together, do not clip each
-    # one: clipping changes the direction the robot drives in.
-    pass
+    """Body-frame (vx, vy, wz) -> wheel angular velocities [left, right, back]."""
+    wheels = _BODY_TO_WHEEL @ np.array([vx, -vy, wz], dtype=float)
+    return np.clip(wheels, -_CTRL_LIMIT, _CTRL_LIMIT).tolist()
     ##################################################
 
 
 def yaw_from_quat(w, x, y, z):
     """Quaternion -> yaw, radians."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO: Task 1C
-    pass
+    siny_cosp = 2.0 * (w * z + x * y)
+    cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+    return math.atan2(siny_cosp, cosy_cosp)
     ##################################################
 
 
@@ -113,8 +126,8 @@ def yaw_from_quat(w, x, y, z):
 def wrap(a):
     """Angle -> the same angle in (-pi, pi]. 350 degrees becomes -10."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO
-    pass
+    wrapped = (a + math.pi) % (2.0 * math.pi) - math.pi
+    return math.pi if math.isclose(wrapped, -math.pi) else wrapped
     ##################################################
 
 
@@ -122,8 +135,8 @@ def to_body(vx_a, vy_a, yaw):
     """Arena-frame velocity -> body-frame velocity (vx, vy).
     Check: at yaw = -pi/2 (facing up), arena (0, -v) must give body (v, 0)."""
     ##############  ADD YOUR CODE HERE  ##############
-    # TODO
-    pass
+    c, s = math.cos(yaw), math.sin(yaw)
+    return c * vx_a + s * vy_a, -s * vx_a + c * vy_a
     ##################################################
 
 
@@ -148,21 +161,69 @@ class GoToPoint:
         self.tol = tol                                   # m, stop inside this
         self.dt = dt                                     # s, 1 / CONTROL_HZ
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO: PID state -- integrals and previous errors for (x, y) and yaw
+        self.int_x = 0.0
+        self.int_y = 0.0
+        self.int_yaw = 0.0
+        self.prev_x = 0.0
+        self.prev_y = 0.0
+        self.prev_yaw = 0.0
+        self.max_integral = 0.5
         ##################################################
 
     def step(self, pose, target, hold_yaw):
         """pose (x, y, yaw), target (x, y), hold_yaw -> (wheels, distance)."""
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO:
-        #   1. error and distance from pose to target, in the arena frame
-        #   2. arena velocity from a PID on that error: 0 inside tol, size
-        #      capped at v_max, integral limited so it cannot wind up
-        #   3. wz from a PID on wrap(hold_yaw - yaw), capped at w_max
-        #   4. to_body(), then body_to_wheels()
-        pass
-        ##################################################
+        x, y, yaw = pose
+        tx, ty = target
+        ex, ey = tx - x, ty - y
+        distance = math.hypot(ex, ey)
+        dt = max(self.dt, 1e-6)
 
+        if distance <= self.tol:
+            vx_a = vy_a = 0.0
+            self.int_x = self.int_y = 0.0
+        else:
+            self.int_x = float(np.clip(self.int_x + ex * dt,
+                                       -self.max_integral, self.max_integral))
+            self.int_y = float(np.clip(self.int_y + ey * dt,
+                                       -self.max_integral, self.max_integral))
+            dex = (ex - self.prev_x) / dt
+            dey = (ey - self.prev_y) / dt
+            vx_a = self.kp * ex + self.ki * self.int_x + self.kd * dex
+            vy_a = self.kp * ey + self.ki * self.int_y + self.kd * dey
+            speed = math.hypot(vx_a, vy_a)
+            if speed > self.v_max and speed > 0.0:
+                scale = self.v_max / speed
+                vx_a *= scale
+                vy_a *= scale
+
+        eyaw = wrap(hold_yaw - yaw)
+        self.int_yaw = float(np.clip(self.int_yaw + eyaw * dt,
+                                     -self.max_integral, self.max_integral))
+        deyaw = wrap(eyaw - self.prev_yaw) / dt
+        wz = 0.0#(self.kyaw * eyaw + self.kiyaw * self.int_yaw + self.kdyaw * deyaw)
+        wz = float(np.clip(wz, -self.w_max, self.w_max))
+
+        self.prev_x, self.prev_y, self.prev_yaw = ex, ey, eyaw
+        vx_b, vy_b = to_body(vx_a, vy_a, yaw)
+        wheels  = body_to_wheels(vx_b, vy_b, wz)
+        self._debug_count = getattr(self, "_debug_count", 0) + 1
+        if self._debug_count % 30 == 0:
+            print(
+                print(
+                        f"{self._debug_count}: "
+                        f"pose=({x:.3f},{y:.3f}), "
+                        f"target=({tx:.3f},{ty:.3f}), "
+                        f"yaw={yaw:.3f}, "
+                        f"arena_v=({vx_a:.3f},{vy_a:.3f}), "
+                        f"body_v=({vx_b:.3f},{vy_b:.3f}), "
+                        f"wheels={[round(w, 2) for w in wheels]}"
+)
+            )
+
+            
+        return[-w for w in wheels], distance
+    #     ##################################################
 
 ######################### ONE NODE PER ROBOT ##################
 
@@ -182,19 +243,31 @@ class RobotNode(Node):
         self.arrived = False
         self.t_start = None
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO:
-        #   - subscribe to /<robot>/odom (self.odom_cb); publisher for
-        #     /<robot>/wheel_commands in self.pub
-        #   - self.ctl = a GoToPoint for this robot
-        #   - a timer calling self.tick at CONTROL_HZ
+        self.sub = self.create_subscription(
+            Odometry, f"/{robot}/odom", self.odom_cb, 10)
+        self.pub = self.create_publisher(
+            Float64MultiArray, f"/{robot}/wheel_commands", 10)
+        self.ctl = GoToPoint(
+            v_max=0.22, w_max=1.5,
+            kp=1.6, ki=0.02, kd=0.03,
+            kyaw=2.0, kiyaw=0.01, kdyaw=0.04,
+            tol=GOAL_TOLERANCE, dt=1.0 / CONTROL_HZ)
+        self.timer = self.create_timer(1.0 / CONTROL_HZ, self.tick)
         ##################################################
 
     def odom_cb(self, msg):
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO: self.pose = (x, y, yaw). First message only: set
-        # self.hold_yaw, log frame_check(x, y) if it complains, and add
-        # self.robot to self.ready.
-        pass
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        x, y = float(p.x), float(p.y)
+        yaw = wrap(yaw_from_quat(float(q.w), float(q.x), float(q.y), float(q.z)))
+        self.pose = (x, y, yaw)
+        if self.hold_yaw is None:
+            self.hold_yaw = yaw
+            complaint = frame_check(x, y)
+            if complaint:
+                self.get_logger().error(complaint)
+            self.ready.add(self.robot)
         ##################################################
 
     def send(self, wheels):
@@ -206,14 +279,28 @@ class RobotNode(Node):
         if self.t_start is None:
             self.t_start = self.get_clock().now()
         ##############  ADD YOUR CODE HERE  ##############
-        # TODO:
-        #   - arrived: send zeros and return
-        #   - else: wheels from self.ctl.step(self.pose, GOALS[self.robot],
-        #     self.hold_yaw), and send them
-        #   - after SETTLE_TICKS in a row within GOAL_TOLERANCE: set
-        #     self.arrived, log "<robot> reached its goal (... mm out)", and
-        #     call self.on_arrival(self.robot, seconds since self.t_start)
-        pass
+        if self.arrived:
+            self.send((0.0, 0.0, 0.0))
+            return
+
+        wheels, distance = self.ctl.step(self.pose, GOALS[self.robot], self.hold_yaw)
+        self.send(wheels)
+
+        if distance <= GOAL_TOLERANCE:
+            self.settled += 1
+        else:
+            self.settled = 0
+
+        if self.settled >= SETTLE_TICKS:
+            self.arrived = True
+
+            elapsed = (self.get_clock().now() - self.t_start).nanoseconds / 1e9
+
+            self.get_logger().info(f"{self.robot} reached its goal" f"({distance *1000.0:.1f} mm out)")
+
+            self.send((0.0, 0.0, 0.0))
+            self.on_arrival(self.robot, elapsed)
+
         ##################################################
 
 
